@@ -104,7 +104,7 @@ await check("success callback advances last_completed_seq and is reflected in /s
     status: "success", reason: "booking_webhook", completed_at: "2026-09-20T00:02:00.000Z",
   });
   assert.equal(r.status, 200);
-  assert.equal((await r.json()).last_completed_seq, 1);
+  assert.deepEqual(await r.json(), { ok: true, last_completed_seq: 1, matched_in_flight: true });
   const s = await status(env);
   assert.equal(s.body.last_completed_seq, 1);
   assert.equal(s.body.in_flight, null);
@@ -128,6 +128,7 @@ await check("a duplicate completion callback is idempotent", async () => {
   await complete(env, payload);
   const r2 = await complete(env, payload);
   assert.equal(r2.status, 200);
+  assert.equal((await r2.json()).matched_in_flight, false, "the repeat no longer matches the cleared reservation");
   const s = await status(env);
   assert.equal(s.body.last_completed_seq, 1);
 });
@@ -142,6 +143,7 @@ await check("a stale dispatch_id (already superseded) is a safe no-op, never reg
 
   const stale = await complete(env, { dispatch_id: first.dispatch_id, target_seq: first.target_seq, status: "success" });
   assert.equal(stale.status, 200);
+  assert.equal((await stale.json()).matched_in_flight, false, "HTTP 200 for a stale id must say it did not match");
   const s = await status(env);
   assert.equal(s.body.last_completed_seq, 2, "must not regress after a late/duplicate callback for an old dispatch");
 });
