@@ -71,3 +71,25 @@ def test_without_coverage_the_legacy_csv_path_is_unchanged():
 
 def test_no_ledger_restored_means_no_source(tmp_path):
     assert mf_ledger.load(tmp_path / "missing") is None
+
+
+def test_coverage_must_be_exactly_the_two_accounts_once_each():
+    """TD 7260038959 (2): a duplicated or unknown account is not coverage."""
+    from yuge_finance.accounting.cost_view import _coverage_proven
+    ok = {"coverage": "complete", "unverified_count": 0}
+    assert _coverage_proven([{"key": "kirayaka", **ok}, {"key": "yamagata", **ok}])
+    assert not _coverage_proven([{"key": "kirayaka", **ok}, {"key": "kirayaka", **ok}])
+    assert not _coverage_proven([{"key": "kirayaka", **ok}, {"key": "other", **ok}])
+    assert not _coverage_proven([{"key": "kirayaka", **ok}, {"key": "yamagata", **ok}, {"key": "yamagata", **ok}])
+
+
+def test_a_covered_month_with_no_lines_is_a_row_with_labour_not_zero(tmp_path):
+    """TD 7260038959 (3): fetched with no expense line is an actual month; labour stays not obtained, never 0."""
+    txns, coverage = ledger(tmp_path, [("2026-09-01", "2026-12-04")], LINES)
+    a = actual_costs(txns, classify, {"2026-10": PAY}, coverage=coverage, closed_before="2026-12")
+    sep = a["2026-09"]
+    assert sep["categories"] == {} and sep["labor"] == {"amount": None, "source": None, "basis": "not_obtained"}
+    assert sep["complete"] is False and sep["coverage"]["accounts"][0]["coverage"] == "complete"
+    # With MF給与 for it, the empty covered closed month is complete at labour only.
+    b = actual_costs(txns, classify, {"2026-09": PAY, "2026-10": PAY}, coverage=coverage, closed_before="2026-12")
+    assert b["2026-09"]["complete"] is True and b["2026-09"]["total_known"] == 900_000
