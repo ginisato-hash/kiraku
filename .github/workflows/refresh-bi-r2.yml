@@ -152,6 +152,25 @@ jobs:
           python -m yuge_finance.labor_actuals_stage "$dir"
           echo "YUGE_LABOR_ACTUAL_DIR=$dir" >> "$GITHUB_ENV"
 
+      # Issue #72 D2 (TD 7073689737): a read-only copy of the private MF bank ledger (kiraku-finance-private, the
+      # generation the MF sync committed) is the cost view's bank source and carries each account's month coverage.
+      # Nothing is written back. If the restore fails or there is no ledger yet, the cost view has no coverage and
+      # no month is shown as 確定 — it never fails the BI refresh.
+      - name: Restore MF bank ledger (read only, cost coverage)
+        id: mf_ledger
+        continue-on-error: true
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          umask 077
+          dir="$RUNNER_TEMP/mf_ledger"
+          if python -m yuge_finance.moneyforward_storage restore --state-dir "$dir" | grep -qx MF_STORAGE_RESTORED; then
+            echo "YUGE_MF_STATE_DIR=$dir" >> "$GITHUB_ENV"; echo "MF ledger restored for cost coverage."
+          else
+            echo "No MF ledger generation; costs carry no coverage."
+          fi
+
       - name: Refresh BI from Beds24
         id: refresh_bi
         env:
