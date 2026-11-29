@@ -93,3 +93,17 @@ def test_a_covered_month_with_no_lines_is_a_row_with_labour_not_zero(tmp_path):
     # With MF給与 for it, the empty covered closed month is complete at labour only.
     b = actual_costs(txns, classify, {"2026-09": PAY, "2026-10": PAY}, coverage=coverage, closed_before="2026-12")
     assert b["2026-09"]["complete"] is True and b["2026-09"]["total_known"] == 900_000
+
+
+def test_the_cost_view_looks_up_payroll_for_months_only_the_coverage_names(tmp_path, monkeypatch):
+    """TD 7260268696: a covered month with no bank line still gets its MF給与 actual (work_month)."""
+    from yuge_finance import monthly
+    ledger(tmp_path / "mf", [("2026-09-01", "2026-12-04")], LINES)   # September: covered, no line
+    labor = tmp_path / "labor"; labor.mkdir()
+    (labor / "labor_actual_2026-09.json").write_text(json.dumps({"work_month": "2026-09", "verification_status": "verified",
+        "period_alignment": "calendar_month", "labor_cost_jpy": 800000}), encoding="utf-8")
+    monkeypatch.setenv("YUGE_MF_STATE_DIR", str(tmp_path / "mf"))
+    monkeypatch.setenv("YUGE_LABOR_ACTUAL_DIR", str(labor))
+    sep = monthly._cost_view(None, "2026-11")["actuals"]["2026-09"]
+    assert sep["labor"]["basis"] == "mf_payroll_actual" and sep["labor"]["amount"] == 800000
+    assert "締め対象月" in sep["labor"]["source"]

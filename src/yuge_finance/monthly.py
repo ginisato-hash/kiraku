@@ -62,7 +62,9 @@ def _cost_view(conn, month: str) -> Dict:
             loaded = None
     txns, coverage = loaded if loaded is not None else (bank_actuals.load_all(conn), None)
     rules = bank_classifier.load_rules()
-    months = sorted({t.transaction_date[:7] for t in txns if t.transaction_date} | {month})
+    # The payroll is looked up for every month the cost view can show: months with bank lines, the selected month,
+    # and every month the coverage speaks for (a covered month with no line still has its MF給与 actual).
+    months = sorted({t.transaction_date[:7] for t in txns if t.transaction_date} | {month} | set(coverage or {}))
     payroll = {m: _payroll_labor_actual(m) for m in months}
     this_month = datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y-%m")
     actuals = cost_view.actual_costs(txns, lambda t: bank_classifier.classify_bank_transaction(t, rules), payroll,
