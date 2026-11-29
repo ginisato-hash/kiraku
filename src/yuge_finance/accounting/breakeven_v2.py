@@ -100,7 +100,7 @@ def labor_actual_from_payroll(payroll: Dict, attendance: Optional[Dict] = None) 
     payroll_hours = payroll.get("worked_hours")
     return {"labor_source": LABOR_SOURCE_MF_PAYROLL, "month": payroll.get("work_month"),
             "cost_status": "computed" if verified else "unverified", "cost": float(payroll["labor_cost_jpy"]) if verified else None,
-            "cost_source": "MF給与 支給控除一覧表（確定済み支給月）",
+            "cost_source": "MF給与 支給控除一覧表（確定済み・締め対象月 work_month）",
             "verification_problems": list(payroll.get("verification_problems") or []),
             "gross_pay": payroll.get("gross_pay_jpy"), "employer_burden": payroll.get("employer_burden_jpy"),
             "employer_burden_basis": payroll.get("employer_burden_basis"), "employee_count": payroll.get("employee_count", 0),
