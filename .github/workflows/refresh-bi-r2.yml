@@ -396,7 +396,11 @@ jobs:
               completed_at: $completed_at
             }')
 
-          http_code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+          # The answer body carries only non-secret booleans/counters; it is
+          # kept so the log can show whether this callback matched the
+          # Coordinator's in-flight reservation (HTTP 200 alone does not say).
+          answer_file="$(mktemp)"
+          http_code=$(curl -s -o "$answer_file" -w "%{http_code}" -X POST \
             "https://kiraku-bi.s-sato-dce.workers.dev/internal/bi-refresh/complete" \
             -H "Authorization: Bearer ${BI_REFRESH_CALLBACK_SECRET}" \
             -H "Content-Type: application/json" \
@@ -404,7 +408,10 @@ jobs:
             -d "$payload") || http_code="curl_error"
 
           # payload本体・secretは出力しない。ステータスと最終判定のcall_statusのみ。
-          echo "completion_callback_http_status=${http_code} dispatch_status=${call_status}"
+          matched_in_flight="$(jq -r 'if (.matched_in_flight|type)=="boolean" then .matched_in_flight else "unknown" end' "$answer_file" 2>/dev/null || echo unknown)"
+          last_completed_seq="$(jq -r 'if (.last_completed_seq|type)=="number" then .last_completed_seq else "unknown" end' "$answer_file" 2>/dev/null || echo unknown)"
+          rm -f "$answer_file"
+          echo "completion_callback_http_status=${http_code} dispatch_status=${call_status} matched_in_flight=${matched_in_flight} last_completed_seq=${last_completed_seq}"
           if [ "$http_code" != "200" ]; then
             echo "::warning::Completion callback did not return 200 (got ${http_code}). The Coordinator's lease-timeout recovery will treat this dispatch as stale and retry it on a later Cron tick — no manual action required."
           fi
