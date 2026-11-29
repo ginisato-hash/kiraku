@@ -165,10 +165,13 @@ jobs:
         run: |
           umask 077
           dir="$RUNNER_TEMP/mf_ledger"
-          if python -m yuge_finance.moneyforward_storage restore --state-dir "$dir" | grep -qx MF_STORAGE_RESTORED; then
-            echo "YUGE_MF_STATE_DIR=$dir" >> "$GITHUB_ENV"; echo "MF ledger restored for cost coverage."
+          # A restore failure and an absent ledger are told apart in the log; either way no coverage is passed on.
+          if ! out=$(python -m yuge_finance.moneyforward_storage restore --state-dir "$dir" 2>/dev/null); then
+            echo "MF_LEDGER_RESTORE_FAILED: costs carry no coverage."
+          elif [ "$out" = "MF_STORAGE_RESTORED" ]; then
+            echo "YUGE_MF_STATE_DIR=$dir" >> "$GITHUB_ENV"; echo "MF_LEDGER_RESTORED for cost coverage."
           else
-            echo "No MF ledger generation; costs carry no coverage."
+            echo "MF_LEDGER_ABSENT (no committed generation): costs carry no coverage."
           fi
 
       - name: Refresh BI from Beds24
@@ -352,6 +355,12 @@ jobs:
       # 常にexit 0で終える（実際の成否は上のsteps自体のjob.statusで既に確定
       # している）。secret値・payload本体は絶対にログしない — HTTPステータス
       # コードのみ報告する。
+      # The restored ledger copy holds bank lines; it lives only in this job's temp directory and is removed
+      # whatever happened above, before anything is reported.
+      - name: Remove the restored MF ledger copy
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/mf_ledger"
+
       - name: Report completion to BI Refresh Coordinator
         if: always()
         env:

@@ -33,14 +33,19 @@ def _month_end(month: str) -> str:
     return f"{month}-{monthrange(y, m)[1]:02d}"
 
 
+BANK_ACCOUNTS = ("kirayaka", "yamagata")
+
+
 def _coverage_proven(accounts: List[dict]) -> bool:
-    """D2 (TD 7073689737): both bank accounts fetched across the whole month, nothing left unverified."""
-    return len(accounts) >= 2 and all(a.get("coverage") == "complete" and a.get("unverified_count") == 0 for a in accounts)
+    """D2 (TD 7073689737 / 7260038959): exactly the two bank accounts, each once, each fetched across the whole
+    month, nothing left unverified. A duplicated or unknown account is not coverage."""
+    return (sorted(a.get("key") for a in accounts) == list(BANK_ACCOUNTS)
+            and all(a.get("coverage") == "complete" and a.get("unverified_count") == 0 for a in accounts))
 
 
 def actual_costs(txns: Iterable, classify: Callable[[object], dict],
                  payroll: Dict[str, Optional[Dict]], coverage: Optional[Dict[str, List[dict]]] = None,
-                 closed_before: Optional[str] = None) -> Dict[str, Dict]:
+                 closed_before: Optional[str] = None, *, legacy_last_date: bool = False) -> Dict[str, Dict]:
     """月 → {categories, labor, unclassified, excluded_payroll_paid, complete, total}。
 
     payroll は 月 → labor_actual_from_payroll の結果（無い月は None）。
@@ -66,7 +71,9 @@ def actual_costs(txns: Iterable, classify: Callable[[object], dict],
             continue
         m["categories"][cat] += amt
     out: Dict[str, Dict] = {}
-    for month in sorted(set(months) | {k for k, v in payroll.items() if v}):
+    # Every month the coverage speaks for is a row, so a month fetched with no expense line is an actual month
+    # (with its labour still not obtained unless MF給与 has it), never confused with a month not fetched.
+    for month in sorted(set(months) | {k for k, v in payroll.items() if v} | set(coverage or {})):
         m = months[month]
         p = payroll.get(month)
         cats = {k: round(v) for k, v in sorted(m["categories"].items())}
@@ -79,11 +86,16 @@ def actual_costs(txns: Iterable, classify: Callable[[object], dict],
         else:
             labor = {"amount": None, "source": None, "basis": "not_obtained"}
         total = sum(cats.values()) + (labor["amount"] or 0)
+        # Only an MF給与 actual makes labour final: a bank cash stand-in is shown, never a basis for 確定 or the forecast.
+        payroll_final = labor["basis"] == "mf_payroll_actual" and labor["amount"] is not None
         row = {"kind": "actual", "categories": cats, "labor": labor, "unclassified": round(m["unclassified"]),
                "unclassified_count": m["unclassified_count"], "excluded_payroll_paid": round(m["excluded_payroll_paid"]),
-               "complete": bool(last_date) and last_date >= _month_end(month) and labor["amount"] is not None
+               # Without coverage nothing proves the month's bank lines are all there (TD 7260038959): not complete,
+               # no bank_through, so no forecast is built on it. The last-transaction-date rule survives only as the
+               # explicit legacy option for a local CSV check.
+               "complete": legacy_last_date and bool(last_date) and last_date >= _month_end(month) and payroll_final
                and m["unclassified_count"] == 0,
-               "bank_through": min(last_date, _month_end(month)) if last_date else None,
+               "bank_through": (min(last_date, _month_end(month)) if last_date else None) if legacy_last_date else None,
                "total_known": round(total)}
         if coverage is not None:
             # D2 (TD 7073689737): with the MF ledger the month is complete only when it has closed, both accounts'
@@ -93,7 +105,7 @@ def actual_costs(txns: Iterable, classify: Callable[[object], dict],
                         for a in coverage.get(month, [])]
             covered = _coverage_proven(accounts)
             closed = closed_before is not None and month < closed_before
-            row["complete"] = covered and closed and labor["amount"] is not None and m["unclassified_count"] == 0
+            row["complete"] = covered and closed and payroll_final and m["unclassified_count"] == 0
             row["bank_through"] = _month_end(month) if covered and closed else None
             row["coverage"] = {"basis": "mf_account_month_v1", "accounts": accounts}
         out[month] = row
