@@ -13,6 +13,7 @@
     <key>HOME</key><string>/Users/gini</string>
     <key>PATH</key><string>/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
+  <key>WorkingDirectory</key><string>/Users/gini/Library/Application Support/kiraku-dispatch-relay</string>
   <key>StartInterval</key><integer>120</integer>
   <key>RunAtLoad</key><true/>
   <key>StandardOutPath</key><string>/Users/gini/Library/Application Support/kiraku-dispatch-relay/launchd.out.log</string>
