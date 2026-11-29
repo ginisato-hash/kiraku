@@ -282,9 +282,12 @@ async function handleBiRefreshComplete(request, env) {
   const loggedDispatchId = doStatus === 200 ? payload.dispatch_id : "(rejected)";
   const reasonBucket = normalizeReasonBucket(payload.reason) || "(none)";
   console.log(`bi_refresh_complete dispatch_id=${loggedDispatchId} target_seq=${payload.target_seq} `
-    + `status=${payload.status} reason_bucket=${reasonBucket} accepted=${doStatus === 200}`);
+    + `status=${payload.status} reason_bucket=${reasonBucket} accepted=${doStatus === 200}`
+    + ` matched_in_flight=${doStatus === 200 ? result.matched_in_flight === true : "-"}`);
   if (doStatus !== 200) return jsonResponse({ ok: false, error: result.error || "invalid_payload" }, 400);
-  return jsonResponse({ ok: true, last_completed_seq: result.last_completed_seq });
+  // matched_in_flight: whether this callback cleared the Coordinator's in-flight reservation (HTTP 200 alone does
+  // not say so). A boolean only; the workflow logs it as the non-secret proof of the match.
+  return jsonResponse({ ok: true, last_completed_seq: result.last_completed_seq, matched_in_flight: result.matched_in_flight === true });
 }
 
 // PII-safeな内部observability endpoint。認証必須。
