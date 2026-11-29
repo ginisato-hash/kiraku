@@ -18,6 +18,7 @@
 //   （refresh-beds24-bi → publish-bi-r2）がそのまま担う。ここでは何も
 //   fetch/生成/publishしない。dispatch token/webhook secret/callback secretの
 //   値は絶対にログしない。
+import { relayEnabled, writeDispatchRelay } from "./dispatchRelay.js";
 import { BiRefreshCoordinator, normalizeReasonBucket } from "./biRefreshCoordinator.js";
 import { todayJst } from "./jstDate.js";
 import { timingSafeEqual } from "./timingSafeEqual.js";
@@ -611,9 +612,14 @@ async function runScheduledEvaluation(event, env) {
   } : undefined;
 
   const modeLabel = isShadow ? "shadow" : "active";
-  const result = await dispatchBiRefreshWorkflow(env, inputs);
+  // Relay mode: the reservation stays in flight (its lease times out as for any dispatch) and the relay agent sends
+  // this exact dispatch; a later reservation overwrites the object, so an expired one is never sent as current.
+  const result = relayEnabled(env)
+    ? await writeDispatchRelay(env, "bi", inputs, nowIso).then(() => ({ ok: true, status: "relay", error: null }),
+      e => ({ ok: false, status: "relay", error: e instanceof Error ? e.message : String(e) }))
+    : await dispatchBiRefreshWorkflow(env, inputs);
   if (result.ok) {
-    console.log(`bi_dispatch_ok cron=${event.cron} mode=${modeLabel} dispatch_id=${decision.dispatch_id || "(none)"} `
+    console.log(`bi_dispatch_${result.status === "relay" ? "relayed" : "ok"} cron=${event.cron} mode=${modeLabel} dispatch_id=${decision.dispatch_id || "(none)"} `
       + `target_seq=${decision.target_seq ?? "(none)"} reason=${inputs ? inputs.reason : "(none)"}`);
     return;
   }
