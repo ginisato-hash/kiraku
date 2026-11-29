@@ -23,7 +23,8 @@ const SHAPES = {
 };
 
 const log = event => { mkdirSync(DIR, { recursive: true }); appendFileSync(LOG, JSON.stringify({ at: new Date().toISOString(), ...event }) + "\n"); };
-const run = (cmd, args) => execFileSync(cmd, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60000, env: { ...process.env, CI: "1" } });
+// launchd starts the agent with cwd "/", where wrangler cannot create its .wrangler cache: always run in DIR.
+const run = (cmd, args) => { mkdirSync(DIR, { recursive: true }); return execFileSync(cmd, args, { cwd: DIR, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60000, env: { ...process.env, CI: "1" } }); };
 const loadState = () => { try { return JSON.parse(readFileSync(STATE, "utf8")); } catch { return { sent: [] }; } };
 const saveState = s => { mkdirSync(dirname(STATE), { recursive: true }); s.sent = s.sent.slice(-300); writeFileSync(STATE, JSON.stringify(s)); };
 
@@ -55,16 +56,22 @@ function confirmedDailyFull(plannedAt) {
   return false;
 }
 
+// Only R2's own "no such key" answer means there is nothing to relay; any other failure (a local file error, sign-in,
+// network) is a read failure and is logged, never silently taken as "nothing to do".
+export const isMissingObject = msg => /The specified key does not exist|NoSuchKey|\[code: 10007\]/.test(msg);
 function readRelay(kind) {
-  try { return JSON.parse(run(WRANGLER, ["r2", "object", "get", `${BUCKET}/${PREFIX}${kind}.json`, "--remote", "--pipe"])); }
-  catch (e) { const msg = String(e.stderr || e.message); if (/not found|does not exist|NoSuchKey|10007/i.test(msg)) return null; throw new Error("relay_read_failed"); }
+  let out;
+  try { out = run(WRANGLER, ["r2", "object", "get", `${BUCKET}/${PREFIX}${kind}.json`, "--remote", "--pipe"]); }
+  catch (e) { if (isMissingObject(String(e.stderr || ""))) return null; throw new Error("relay_read_failed"); }
+  return JSON.parse(out);
 }
 
 export function main(nowMs = Date.now()) {
-  const state = loadState();
+  const state = loadState(), seen = {};
   for (const kind of ["bi", "mf"]) {
     let o;
-    try { o = readRelay(kind); } catch (e) { log({ kind, event: "read_failed" }); continue; }
+    try { o = readRelay(kind); } catch (e) { seen[kind] = "read_failed"; log({ kind, event: "read_failed", detail: String(e.message).slice(0, 80) }); continue; }
+    seen[kind] = o ? (o.inputs?.dispatch_id ?? "untracked") : "none";
     if (!o) continue;
     const id = o.inputs?.dispatch_id ? `${kind}:${o.inputs.dispatch_id}` : null;
     if (id && state.sent.includes(id)) continue;
@@ -82,6 +89,8 @@ export function main(nowMs = Date.now()) {
       log({ kind, event: "dispatched", dispatch_id: inputs.dispatch_id, workflow: o.workflow, full: inputs.full ?? null, created_at: o.created_at });
     } catch (e) { log({ kind, event: "dispatch_failed", dispatch_id: inputs.dispatch_id, status: /HTTP (\d{3})/.exec(String(e.stderr || ""))?.[1] ?? null }); }
   }
+  // Heartbeat: every run leaves what it read, so a silent agent is visible.
+  writeFileSync(join(DIR, "heartbeat.json"), JSON.stringify({ at: new Date(nowMs).toISOString(), seen }));
 }
 
 if (fileURLToPath(import.meta.url) === process.argv[1]) main();
