@@ -91,7 +91,8 @@ function readRelay(kind) {
 
 export function main(clock = () => Date.now()) {
   const started = clock(), seen = {};
-  if (!acquireLock(started)) { log({ event: "locked" }); return; }
+  // The lock age is a file time, so it is measured against the real clock, never the injected one.
+  if (!acquireLock(Date.now())) { log({ event: "locked" }); return; }
   try {
     let state;
     try { state = loadState(); } catch (e) { seen.state = e.message; log({ event: e.message }); return; }
