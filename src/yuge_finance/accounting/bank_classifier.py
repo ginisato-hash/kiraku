@@ -77,8 +77,10 @@ def _match(tx: BankActualTransaction, rule: dict) -> bool:
     cc = m.get("counterparty_contains")
     if not cc:
         return False
-    hay = f"{tx.counterparty_raw} {tx.memo_raw}"
-    return any(s in hay for s in cc)
+    # D2: the bank CSV wrote half-width kana (ﾌﾘｺﾐﾃｽｳﾘﾖｳ) and MF writes full-width (フリコミテスウリヨウ). Both the
+    # description and the rule are compared after NFKC, so one rule matches either source.
+    hay = unicodedata.normalize("NFKC", f"{tx.counterparty_raw} {tx.memo_raw}")
+    return any(unicodedata.normalize("NFKC", str(s)) in hay for s in cc)
 
 
 def classify_bank_transaction(tx: BankActualTransaction, rules_cfg: Optional[dict] = None) -> dict:

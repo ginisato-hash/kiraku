@@ -86,3 +86,36 @@ def test_vehicle_loan_trio_flagged_as_debt_service_requires_review():
         assert cls["cost_model_category"] == "vehicle"
         assert cls["fixed_or_variable"] == "debt_service"
         assert cls["requires_review"] is True
+
+
+# D2 (TD 7263462036): MF writes full-width kana; the rules were written for the bank CSV's half-width kana.
+import pytest as _pytest
+from yuge_finance.accounting.bank_classifier import classify_bank_transaction as _classify, load_rules as _rules
+from yuge_finance.normalize.schema import BankActualTransaction as _Tx
+
+
+@_pytest.mark.parametrize("raw,amount,rule,category", [
+    ("出金 フリコミテスウリヨウ", -440, "bank_actual_furikomi_fee", "bank_fee"),
+    ("出金 FBIBテスウリヨウ", -3300, "bank_actual_fbib_fee", "bank_fee"),
+    ("出金 セイサクコウコ(コクミン", -138851, "bank_actual_policy_finance_corp", "debt_service_bank"),
+    ("出金 ZHゼイリシホウシユウ", -39600, "bank_actual_tax_accountant", "tax_accountant_fee"),
+    ("出金 SMBC(ニツポンオ-チス", -50600, "bank_actual_nippon_otis", "elevator_maintenance"),
+    ("出金 ﾌﾘｺﾐﾃｽｳﾘﾖｳ", -440, "bank_actual_furikomi_fee", "bank_fee"),
+    ("手数料", -660, "bank_actual_generic_fee", "bank_fee"),
+    ("出金 MBS.ニツシンカサイ", -1231310, "bank_actual_nisshin_fire", "insurance"),
+    ("出金 MHF)コウコダンシン", -82470, "bank_actual_jfc_group_credit_life", "insurance"),
+    ("出金 キラヤカギンコウリ-ス", -16051, "bank_actual_kirayaka_lease", "lease"),
+])
+def test_rules_match_full_and_half_width_descriptions(raw, amount, rule, category):
+    c = _classify(_Tx(transaction_date="2026-10-15", signed_amount=amount, counterparty_raw=raw, memo_raw=""), _rules())
+    assert (c["rule_id"], c["cost_model_category"], c["requires_review"]) == (rule, category, False)
+
+
+@_pytest.mark.parametrize("raw,amount", [
+    ("手数料", -5500),            # a large 'fee' is not assumed to be a bank charge
+    ("PBサトウ タロウ", -61265),   # a transfer to a person stays for review
+    ("ヤマギンCS", -49613),       # a card settlement mixes many expenses
+])
+def test_ambiguous_lines_stay_for_review(raw, amount):
+    c = _classify(_Tx(transaction_date="2026-10-15", signed_amount=amount, counterparty_raw=raw, memo_raw=""), _rules())
+    assert c["cost_model_category"] == "unknown" or c["requires_review"] is True
