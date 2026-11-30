@@ -292,3 +292,45 @@ def test_bad_json_exception_has_no_payload_in_traceback():
         fetch(instance)
     assert exc.value.__context__ is None
     assert private not in "".join(traceback.format_exception(exc.type, exc.value, exc.tb))
+
+
+def journal(identity="j1", day="2026-10-05", **overrides):
+    return {"id": identity, "transaction_date": day, "number": 1, "memo": "", "is_realized": True, "journal_type": "journal_entry",
+            "entered_by": "JOURNAL_TYPE_NORMAL", "transaction_id": None, "tags": [], "voucher_file_ids": [],
+            "branches": [{"remark": "", "debitor": {"value": 100, "account_name": "通信費"}, "creditor": {"value": 100, "account_name": "普通預金"}}],
+            **overrides}
+
+
+def journal_page(rows, total=None, pages=1):
+    return Response({"journals": rows, "metadata": {"total_count": len(rows) if total is None else total, "total_pages": pages}})
+
+
+def test_journals_all_pages_read_only_and_office_scoped():
+    rows = [journal(f"j{i}") for i in range(11)]
+    instance, session, _ = client([token(), journal_page(rows[:10], total=11, pages=2), journal_page(rows[10:], total=11, pages=2)])
+    assert instance.list_journals("2026-10-01", "2026-10-31", per_page=10) == rows
+    calls = session.calls[1:]
+    assert [c["method"] for c in calls] == ["GET", "GET"]
+    assert all(c["url"].startswith(f"{API_BASE_URL}/journals?") for c in calls)
+    assert [c["params"]["page"] for c in calls] == [1, 2]
+    assert all(c["params"]["office_code"] == OFFICE and c["params"]["start_date"] == "2026-10-01" for c in calls)
+
+
+@pytest.mark.parametrize("bad", [
+    lambda: journal_page([journal("j1"), journal("j1")], total=2),           # duplicate id
+    lambda: journal_page([journal("j1", day="2026-11-01")]),                 # outside the window
+    lambda: journal_page([journal("j1")], total=2),                          # fewer rows than counted
+    lambda: journal_page([{**journal("j1"), "branches": None}]),             # not a journal
+    lambda: Response({"journals": [], "metadata": {"total_count": 0, "total_pages": 3}}),
+])
+def test_journals_never_return_a_partial_or_foreign_set(bad):
+    instance, _, _ = client([token(), bad()])
+    with pytest.raises(MoneyForwardError):
+        instance.list_journals("2026-10-01", "2026-10-31")
+
+
+def test_journals_refusal_carries_only_the_status():
+    instance, _, _ = client([token(), Response({"error": "secret upstream text"}, status=403)])
+    with pytest.raises(MoneyForwardError) as info:
+        instance.list_journals("2026-10-01", "2026-10-31")
+    assert info.value.status_code == 403 and "secret" not in str(info.value)

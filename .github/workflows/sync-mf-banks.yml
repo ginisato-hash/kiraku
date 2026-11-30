@@ -163,6 +163,21 @@ jobs:
             exit "$sync_exit_code"
           fi
 
+      # Read-only MF journal book (GET /journals) into the same private ledger: A2 registration
+      # reconciliation and D2 evidence.  Its own failure never fails or blocks the bank sync,
+      # and only codes and counts are printed.
+      - name: Fetch MF journal book (read only, private)
+        if: steps.gate.outputs.enabled == 'true' && steps.sync.outcome == 'success'
+        id: journals
+        continue-on-error: true
+        env:
+          MF_API_KEY: ${{ secrets.MF_API_KEY }}
+          MF_OFFICE_CODE: ${{ secrets.MF_OFFICE_CODE }}
+        run: |
+          umask 077
+          out="$(python -m yuge_finance.ingest.mf_journals --state-dir data/private/moneyforward 2>/dev/null)" || true
+          printf '%s\n' "$out" | grep -E '^MF_JOURNALS_[A-Z_]+( [0-9a-z:,_-]+)?$' || echo "MF_JOURNALS_NO_OUTPUT"
+
       - name: Require a new summary before publishing
         if: >-
           ${{ !cancelled() && steps.gate.outputs.enabled == 'true'
