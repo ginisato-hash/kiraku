@@ -69,8 +69,10 @@ def test_refusal_is_recorded_not_zero_and_never_raises(tmp_path):
     client = FakeClient(refuse=403)
     out = mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
     assert out["status"] == "forbidden" and len(client.calls) == 1, "one refusal stops asking"
-    assert rows(tmp_path, "SELECT month, status, journal_count, error_code FROM mf_journal_months") == [
-        {"month": "2026-08", "status": "forbidden", "journal_count": None, "error_code": "http_403"}]
+    assert rows(tmp_path, "SELECT month, status, journal_count, error_code, last_attempt_status FROM mf_journal_months ORDER BY month") == [
+        {"month": "2026-08", "status": "never_complete", "journal_count": None, "error_code": "http_403", "last_attempt_status": "forbidden"},
+        {"month": "2026-09", "status": "never_complete", "journal_count": None, "error_code": None, "last_attempt_status": "not_attempted_after_forbidden"},
+        {"month": "2026-10", "status": "never_complete", "journal_count": None, "error_code": None, "last_attempt_status": "not_attempted_after_forbidden"}]
     assert rows(tmp_path, "SELECT count(*) AS n FROM mf_journals") == [{"n": 0}]
 
 
@@ -81,3 +83,65 @@ def test_cli_prints_codes_and_counts_only(tmp_path, monkeypatch, capsys):
     assert mf_journals.main(["--state-dir", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     assert out.startswith("MF_JOURNALS_COMPLETE ") and "秘密" not in out and "2026-10:complete:1" in out
+
+
+def _age(state_dir, month, hours):
+    conn = sqlite3.connect(state_dir / "ledger.sqlite")
+    with conn:
+        stamp = (NOW - __import__("datetime").timedelta(hours=hours)).isoformat(timespec="seconds")
+        conn.execute("UPDATE mf_journal_months SET fetched_at = ? WHERE month = ?", (stamp, month))
+    conn.close()
+
+
+def _months(state_dir):
+    return {r["month"]: (r["status"], r["last_attempt_status"]) for r in rows(state_dir, "SELECT month, status, last_attempt_status FROM mf_journal_months")}
+
+
+def test_a_journal_moved_into_a_cached_month_is_read_there_in_the_same_run(tmp_path):
+    seed(tmp_path, first="2026-09-02")
+    client = FakeClient({"2026-09": [], "2026-10": [j("x", "2026-10-05", "T1")]})
+    mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    # MF re-dates x into September. September's snapshot is fresh (cached); October is due.
+    client.months = {"2026-09": [j("x", "2026-09-30", "T1")], "2026-10": []}
+    _age(tmp_path, "2026-10", 30)
+    out = mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    assert out["status"] == "complete" and set(out["months"]) == {"2026-09", "2026-10"}
+    assert rows(tmp_path, "SELECT id, month FROM mf_journals") == [{"id": "x", "month": "2026-09"}], "never lost, never twice"
+    assert _months(tmp_path) == {"2026-09": ("complete", "complete"), "2026-10": ("complete", "complete")}
+
+
+def test_a_journal_moved_out_of_a_cached_month_does_not_break_the_insert(tmp_path):
+    seed(tmp_path, first="2026-09-02")
+    client = FakeClient({"2026-09": [j("x", "2026-09-30", "T1")], "2026-10": []})
+    mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    client.months = {"2026-09": [], "2026-10": [j("x", "2026-10-01", "T1")]}
+    _age(tmp_path, "2026-10", 30)  # only October is due; September (which still holds x) is cached
+    out = mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    assert out["months"]["2026-10"]["moved_from"] == ["2026-09"]
+    assert rows(tmp_path, "SELECT id, month FROM mf_journals") == [{"id": "x", "month": "2026-10"}]
+    assert _months(tmp_path)["2026-09"] == ("complete", "complete"), "the source month was read again in the same run"
+
+
+def test_after_a_refusal_an_old_complete_snapshot_is_history_not_current(tmp_path):
+    seed(tmp_path, first="2026-09-02")
+    client = FakeClient({"2026-09": [j("a", "2026-09-03")], "2026-10": [j("b", "2026-10-03")]})
+    mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    conn = mf_journals._connect(tmp_path)
+    assert mf_journals.current_month_state(conn, "1234-5678", "2026-10", NOW)["usable"] is True
+    conn.close()
+    later = NOW + __import__("datetime").timedelta(hours=25)
+    # The office check itself fails: no month is current any more, though the old rows stay as history.
+    bad = FakeClient(); bad.get_office = lambda: (_ for _ in ()).throw(MoneyForwardError("x", status_code=403))
+    out = mf_journals.sync_journals(state_dir=tmp_path, client=bad, now=later)
+    assert out["status"] == "office_forbidden"
+    conn = mf_journals._connect(tmp_path)
+    assert all(not mf_journals.current_month_state(conn, "1234-5678", m, later)["usable"] for m in ("2026-09", "2026-10"))
+    conn.close()
+    # A 429 on the first month stops the run; the untried month is recorded as not tried, not as complete.
+    limited = FakeClient(refuse=429)
+    out = mf_journals.sync_journals(state_dir=tmp_path, client=limited, now=later)
+    assert len(limited.calls) == 1 and out["months"]["2026-10"]["status"] == "not_attempted_after_rate_limited"
+    assert _months(tmp_path)["2026-10"] == ("complete", "not_attempted_after_rate_limited")
+    conn = mf_journals._connect(tmp_path)
+    assert not mf_journals.current_month_state(conn, "1234-5678", "2026-10", later)["usable"]
+    conn.close()
