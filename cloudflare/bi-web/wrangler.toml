@@ -1,12 +1,17 @@
 name = "kiraku-bi"
 main = "src/worker.js"
 compatibility_date = "2026-07-08"
+# Version preview URLs would serve older versions with the closed public routes.
+preview_urls = false
 
 # HTML/JS/CSS は Static Assets から配信（BIデータは同梱しない）
 [assets]
 directory = "./public"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
+# The Worker answers first so no static file (or a stray public/data/*.json)
+# is served without it; public BI data is closed (kiraku-guest-os #72).
+run_worker_first = true
 
 # BIデータ（JSON/CSV）は R2 から読む。binding名・bucket名は固定。
 [[r2_buckets]]
@@ -48,6 +53,10 @@ new_sqlite_classes = ["BiRefreshCoordinator"]
 # reads at JST01-05; catch up the planned JST03:17 full at JST06:17. Turn off
 # only after the provider announces the end. BI cron/planner are unaffected.
 MF_NIGHTLY_MAINTENANCE = "true"
+# GitHub rejects the Worker's dispatch token (401 since 2026-11-27 23:17 JST, kiraku-guest-os #72). "relay": the BI
+# and MF crons keep deciding as before but write the decided dispatch to BI_DATA _ops/dispatch-relay/ and the
+# operator host's signed-in relay agent (tools/dispatch-relay) sends it. Remove to return to direct dispatch.
+GITHUB_DISPATCH_TRANSPORT = "relay"
 # 喜らく単体のBeds24 property id。Webhook payloadのbooking.propertyIdが
 # これと一致しない場合はrejectする（他物件のWebhookを誤って受理しない）。
 KIRAKU_PROPERTY_ID = "330695"

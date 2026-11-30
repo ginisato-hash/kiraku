@@ -1,3 +1,5 @@
+import { relayEnabled, writeDispatchRelay } from "./dispatchRelay.js";
+
 // Scheduling metadata only. MF credentials, account IDs and financial payloads
 // stay in the existing private Actions workflow. No HTTP route invokes this.
 export const MF_BANK_CRON = "17 * * * *";
@@ -70,6 +72,15 @@ export async function dispatchMfBankSync(event, env) {
       dispatch_id: inputs.dispatch_id, full_planned_at: inputs.full_planned_at,
     }));
     return { ...inputs, deferred: true };
+  }
+  if (relayEnabled(env)) {
+    // The relay agent confirms today's full from GitHub's run history (the same rule as confirmedDailyFull below)
+    // before it dispatches; the Worker cannot read GitHub without its own credential.
+    const needsFullConfirmation = env.MF_NIGHTLY_MAINTENANCE === "true" && jstHour >= 6;
+    await writeDispatchRelay(env, "mf", inputs, inputs.scheduled_at, { needs_full_confirmation: needsFullConfirmation });
+    console.log(JSON.stringify({ event: "mf_workflow_relayed", dispatch_id: inputs.dispatch_id, scheduled_at: inputs.scheduled_at,
+      full: inputs.full === "true", full_planned_at: inputs.full_planned_at, needs_full_confirmation: needsFullConfirmation }));
+    return { ...inputs, relayed: true };
   }
   if (!env.GITHUB_ACTIONS_DISPATCH_TOKEN) throw new Error("mf_dispatch_token_missing");
   if (env.MF_NIGHTLY_MAINTENANCE === "true" && jstHour >= 6) {

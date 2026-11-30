@@ -9,18 +9,71 @@ DBの既存データを読むだけの純計算（仕訳生成・PL/BS/CF確定�
 """
 from __future__ import annotations
 
+import calendar
+import os
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from dataclasses import fields
 from pathlib import Path
 from typing import Dict, List
 
 from . import config, db
-from .accounting import (beds24_revenue_logic, breakeven_model, debt_journal, journal_engine,
+from .accounting import (beds24_revenue_logic, breakeven_model, breakeven_v2, debt_journal, journal_engine,
                          kpi, labor_model, pace_model, pl_bs_cf, reconciliation,
                          revenue_recon, room_type_metrics, trial_balance)
 from .ingest import opening_balance
 from .normalize import validators
 from .normalize.schema import JournalEntry
 from .reports import bank_cashflow_report
+
+
+
+def _payroll_labor_actual(month: str):
+    """L 第2段: YUGE_LABOR_ACTUAL_DIR/labor_actual_YYYY-MM.json（mf_payroll_csv の月合計、氏名なし）があれば実績人件費。
+
+    無い月は None（段階モデルの仮定のまま）。未取得を 0 にしない。
+    """
+    import json
+    import os
+    from pathlib import Path
+    d = os.environ.get("YUGE_LABOR_ACTUAL_DIR")
+    if not d:
+        return None
+    f = Path(d) / f"labor_actual_{month}.json"
+    if not f.is_file():
+        return None
+    summary = json.loads(f.read_text(encoding="utf-8"))
+    if summary.get("work_month") != month:
+        return None
+    return breakeven_v2.labor_actual_from_payroll(summary)
+
+def _cost_view(conn, month: str) -> Dict:
+    """D2: 銀行出金（費目候補）とMF給与実績から月別の費用実績、完了月平均の基準予測（当月〜3か月先）。"""
+    from .accounting import bank_classifier, cost_view
+    from .ingest import bank_actuals, mf_ledger
+    # D2 (TD 7073689737): the restored private MF ledger, when the job provides it, is the bank source and carries
+    # the account × month coverage; otherwise the local bank CSV import (no coverage, never shown as 確定).
+    mf_dir = os.environ.get("YUGE_MF_STATE_DIR")
+    loaded = None
+    if mf_dir:
+        try:
+            loaded = mf_ledger.load(Path(mf_dir))
+        except Exception:
+            loaded = None
+    txns, coverage = loaded if loaded is not None else (bank_actuals.load_all(conn), None)
+    rules = bank_classifier.load_rules()
+    # The payroll is looked up for every month the cost view can show: months with bank lines, the selected month,
+    # and every month the coverage speaks for (a covered month with no line still has its MF給与 actual).
+    months = sorted({t.transaction_date[:7] for t in txns if t.transaction_date} | {month} | set(coverage or {}))
+    payroll = {m: _payroll_labor_actual(m) for m in months}
+    this_month = datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y-%m")
+    actuals = cost_view.actual_costs(txns, lambda t: bank_classifier.classify_bank_transaction(t, rules), payroll,
+                                     coverage=coverage, closed_before=this_month)
+    y, mo = int(month[:4]), int(month[5:7])
+    ahead = [f"{y + (mo - 1 + i) // 12:04d}-{(mo - 1 + i) % 12 + 1:02d}" for i in range(4)]
+    return {"actuals": actuals, "forecast": cost_view.baseline_forecast(actuals, ahead),
+            "rules": "実績=銀行出金の費目候補（借入返済・回収を除く、未分類は別）＋MF給与確定実績（給与系の銀行出金は重複として除外）。"
+                     "予測=完了月の直近最大3か月平均。請求書の未払いは支払時の銀行出金で計上されるため加えない。"}
 
 
 def _prior_period_entries(conn, month: str) -> List[JournalEntry]:
@@ -123,6 +176,7 @@ def assemble(month: str, conn, workbook_path: Path = None, today_jst=None) -> Di
 
     # --- 銀行口座実績レイヤー（BI/分析専用。仕訳・PL/BS/CFには一切反映しない）---
     bank_actual_bi = bank_cashflow_report.compute_bi_fields(conn)
+    cost_view = _cost_view(conn, month)
 
     # --- 本日のグローバルサマリー（BI専用。月選択に依らず全予約対象。月またぎ予約を
     #     按分するため月フィルタ無しで全件読む）---
@@ -140,6 +194,35 @@ def assemble(month: str, conn, workbook_path: Path = None, today_jst=None) -> Di
     room_type_config = room_type_metrics.load_room_type_config()
     room_type_kpi = room_type_metrics.calculate_room_type_metrics(
         all_bookings, month, room_type_config, revenue_exclude)
+
+    # --- 宿泊日KPI（泊日按分の同一系列でBEP達成・ペースも再計算。旧チェックイン月系列は変更しない）---
+    stay_rev = room_type_kpi["stay_date_room_revenue_raw"]
+    stay_model = breakeven_model.build(
+        month, beds24_revenue=stay_rev, adr=room_type_kpi["adr_gross"],
+        labor_total_base_case=labor["labor_total_base_case"],
+        room_nights=room_type_kpi["sold_room_nights"],
+        monthly_debt_principal_payment=debt["monthly_debt_principal_payment"],
+        monthly_debt_interest_payment=debt["monthly_debt_interest_payment"],
+        debt_service_status=debt["debt_service_status"])
+    stay_pace = pace_model.build(
+        month, cash_operating_breakeven_revenue=stay_model["cash_operating_breakeven_revenue"],
+        beds24_month_on_the_books_revenue=stay_rev, adr=room_type_kpi["adr_gross"])
+    mc_item = breakeven_model._cfg().get("fixed_cost_items", {}).get("mc_fixed_fee", {})
+    mc_fixed_in_cash = float(mc_item.get("monthly_amount", 0)) if mc_item.get("include_in_cash_bep") else 0.0
+    room_type_kpi["stay_date_kpi"] = room_type_metrics.stay_date_kpi(
+        room_type_kpi, stay_model, stay_pace, mc_fixed_in_cash)
+
+    # --- 損益分岐 v2（MC契約込み・泊日在庫・段階人件費。全整数客室泊を評価）---
+    bm_cfg = breakeven_model._cfg()
+    days = range(1, calendar.monthrange(*(int(x) for x in month.split("-")))[1] + 1)
+    capacities = [sum(room_type_metrics.capacity_on(spec, f"{month}-{d:02d}") for key, spec in room_type_config.items() if key != "unknown")
+                  for d in days]
+    fixed_non_mc = breakeven_model.fixed_cost_totals(bm_cfg, 0.0)["cash_fixed_cost_before_labor"] - mc_fixed_in_cash
+    sold = room_type_kpi["sold_room_nights"]
+    room_type_kpi["stay_date_kpi"]["breakeven_v2"] = breakeven_v2.build(
+        capacities, (stay_rev / sold) if sold else None, breakeven_model.variable_cost_rates(bm_cfg)["variable_cost_rate_total"],
+        fixed_non_mc, labor_model._cfg(), {"revenue": stay_rev, "sold_room_nights": sold},
+        labor_actual_input=_payroll_labor_actual(month))
 
     # --- 本日のグローバルサマリーdetailsに部屋タイプを付与（既存のroom_type_metrics分類
     #     ロジックを再利用。daily_global_summary側のdetailsは同じlistオブジェクトを
@@ -185,6 +268,7 @@ def assemble(month: str, conn, workbook_path: Path = None, today_jst=None) -> Di
         "debit_total": jd, "credit_total": jc,
         "image_issues": 0, "workbook_path": workbook_path,
         "bank_actual_bi": bank_actual_bi,
+        "cost_view": cost_view,
         "today_global_summary": today_global_summary,
         "room_type_metrics": room_type_kpi,
     }
