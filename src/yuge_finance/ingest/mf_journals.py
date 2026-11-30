@@ -39,7 +39,13 @@ CREATE TABLE IF NOT EXISTS mf_journal_months (
     fetched_at TEXT NOT NULL, error_code TEXT,
     PRIMARY KEY (office_code, month)
 );
+CREATE TABLE IF NOT EXISTS mf_journal_runs (
+    office_code TEXT NOT NULL, attempted_at TEXT NOT NULL, status TEXT NOT NULL, error_code TEXT,
+    PRIMARY KEY (office_code, attempted_at)
+);
 """
+# Columns added after the first release: the last attempt is kept apart from the last successful snapshot.
+ATTEMPT_COLUMNS = (("last_attempt_at", "TEXT"), ("last_attempt_status", "TEXT"))
 
 
 def _month_bounds(month: str) -> tuple[str, str]:
@@ -62,12 +68,41 @@ def closed_months(conn: sqlite3.Connection, office_code: str, now: datetime) -> 
     return months[-MAX_MONTHS:]
 
 
+def _ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(SCHEMA)
+    have = {r["name"] for r in conn.execute("PRAGMA table_info(mf_journal_months)")}
+    for name, kind in ATTEMPT_COLUMNS:
+        if name not in have:
+            conn.execute(f"ALTER TABLE mf_journal_months ADD COLUMN {name} {kind}")
+
+
 def _due(conn: sqlite3.Connection, office_code: str, month: str, now: datetime) -> bool:
-    row = conn.execute("SELECT status, fetched_at FROM mf_journal_months WHERE office_code = ? AND month = ?",
+    row = conn.execute("SELECT status, fetched_at, last_attempt_status FROM mf_journal_months WHERE office_code = ? AND month = ?",
                        (office_code, month)).fetchone()
-    if row is None or row["status"] != "complete":
+    if row is None or row["status"] != "complete" or row["last_attempt_status"] not in (None, "complete"):
         return True
     return datetime.fromisoformat(row["fetched_at"]) <= now - timedelta(hours=REFRESH_HOURS)
+
+
+def _attempt(conn: sqlite3.Connection, office: str, months: List[str], status: str, stamp: str) -> None:
+    """Record this run's outcome for months it could not read. The last successful snapshot (status/fetched_at)
+    stays as history, but last_attempt_status says it is not current, so no consumer adopts it as complete."""
+    for month in months:
+        conn.execute("""INSERT INTO mf_journal_months (office_code, month, status, journal_count, fetched_at, error_code, last_attempt_at, last_attempt_status)
+            VALUES (?, ?, 'never_complete', NULL, ?, NULL, ?, ?)
+            ON CONFLICT(office_code, month) DO UPDATE SET last_attempt_at=excluded.last_attempt_at, last_attempt_status=excluded.last_attempt_status""",
+                     (office, month, stamp, stamp, status))
+
+
+def current_month_state(conn: sqlite3.Connection, office_code: str, month: str, now: datetime) -> Optional[dict]:
+    """For consumers (A2/D2): a month is usable only when its last attempt succeeded and the snapshot is fresh."""
+    row = conn.execute("SELECT * FROM mf_journal_months WHERE office_code = ? AND month = ?", (office_code, month)).fetchone()
+    if row is None:
+        return None
+    usable = (row["status"] == "complete" and row["last_attempt_status"] == "complete"
+              and datetime.fromisoformat(row["fetched_at"]) > now - timedelta(hours=REFRESH_HOURS + 6))
+    return {"month": month, "usable": usable, "status": row["status"], "last_attempt_status": row["last_attempt_status"],
+            "fetched_at": row["fetched_at"], "count": row["journal_count"]}
 
 
 def _status_for(exc: MoneyForwardError) -> str:
@@ -76,38 +111,84 @@ def _status_for(exc: MoneyForwardError) -> str:
 
 def sync_journals(*, state_dir: Path = DEFAULT_STATE_DIR, client: Optional[MoneyForwardClient] = None,
                   now: Optional[datetime] = None) -> Dict:
-    """Fetch every due closed month in full and replace that month's snapshot. Never raises for an API refusal."""
+    """Fetch every due closed month in full and replace that month's snapshot. Never raises for an API refusal.
+
+    - A journal whose date MF moved to another month is removed from its old month in the same transaction,
+      and the old month is marked stale (re-read next time), so the id is never in two months nor lost.
+    - An office check failure, a refusal or a rate limit is recorded as this run's attempt for every month it
+      could not read; the earlier successful snapshot is kept only as history, never as current.
+    - A 401/403/429 stops further reads in this run (no burst of failing calls); the next run retries.
+    """
     now = now or datetime.now(timezone.utc)
     stamp = now.astimezone(timezone.utc).isoformat(timespec="seconds")
     client = client or MoneyForwardClient()
     conn = _connect(Path(state_dir))
     try:
-        conn.executescript(SCHEMA)
+        _ensure_schema(conn)
         office = client.office_code
-        # The same office check as the bank sync: another office's journals are never stored.
+        months = closed_months(conn, office, now)
         try:
             client.get_office()
         except MoneyForwardError as exc:
-            return {"status": "office_" + _status_for(exc), "months": {}}
+            status = "office_" + _status_for(exc)
+            with conn:
+                _attempt(conn, office, months, status, stamp)
+                conn.execute("INSERT OR REPLACE INTO mf_journal_runs VALUES (?, ?, ?, ?)", (office, stamp, status, f"http_{exc.status_code}" if exc.status_code else None))
+            return {"status": status, "months": {m: {"status": status} for m in months}}
         result: Dict[str, Dict] = {}
-        for month in closed_months(conn, office, now):
-            if not _due(conn, office, month, now):
-                continue
+        due = [m for m in months if _due(conn, office, m, now)]
+        i = -1
+        while i + 1 < len(due) and i + 1 < 3 * MAX_MONTHS:
+            i += 1
+            month = due[i]
             first, last = _month_bounds(month)
             try:
                 rows = client.list_journals(first, last)
             except MoneyForwardError as exc:
                 status = _status_for(exc)
                 with conn:
-                    conn.execute("""INSERT INTO mf_journal_months VALUES (?, ?, ?, NULL, ?, ?)
-                        ON CONFLICT(office_code, month) DO UPDATE SET status=excluded.status, journal_count=NULL,
-                          fetched_at=excluded.fetched_at, error_code=excluded.error_code""",
-                                 (office, month, status, stamp, f"http_{exc.status_code}" if exc.status_code else "invalid_response"))
-                result[month] = {"status": status}
-                if status in ("unauthorized", "forbidden"):
-                    break  # The same refusal applies to every month; do not keep asking.
+                    conn.execute("""INSERT INTO mf_journal_months (office_code, month, status, journal_count, fetched_at, error_code, last_attempt_at, last_attempt_status)
+                        VALUES (?, ?, 'never_complete', NULL, ?, ?, ?, ?)
+                        ON CONFLICT(office_code, month) DO UPDATE SET error_code=excluded.error_code,
+                          last_attempt_at=excluded.last_attempt_at, last_attempt_status=excluded.last_attempt_status""",
+                                 (office, month, stamp, f"http_{exc.status_code}" if exc.status_code else "invalid_response", stamp, status))
+                    result[month] = {"status": status}
+                    if status in ("unauthorized", "forbidden", "rate_limited"):
+                        # The same refusal or limit applies to the rest: record them as not tried, stop asking.
+                        rest = due[i + 1:]
+                        _attempt(conn, office, rest, f"not_attempted_after_{status}", stamp)
+                        result.update({m: {"status": f"not_attempted_after_{status}"} for m in rest})
+                if status in ("unauthorized", "forbidden", "rate_limited"):
+                    break
                 continue
             with conn:
+                ids = [r["id"] for r in rows]
+                moved = set()
+                for k in range(0, len(ids), 500):
+                    chunk = ids[k:k + 500]
+                    for r in conn.execute(f"SELECT DISTINCT month FROM mf_journals WHERE office_code = ? AND month <> ? AND id IN ({','.join('?' * len(chunk))})",
+                                          (office, month, *chunk)):
+                        moved.add(r["month"])
+                    conn.execute(f"DELETE FROM mf_journals WHERE office_code = ? AND month <> ? AND id IN ({','.join('?' * len(chunk))})", (office, month, *chunk))
+                for other in moved:
+                    # The other month lost a journal that MF now dates here: it is no longer a complete snapshot,
+                    # and it is read again in this run.
+                    conn.execute("""UPDATE mf_journal_months SET status='stale', last_attempt_status='stale_moved_journal', last_attempt_at=?
+                        WHERE office_code = ? AND month = ?""", (stamp, office, other))
+                    if other not in due[i + 1:]:
+                        due.append(other)
+                # Journals that left this month may now be dated in a month read earlier (cached): every other month
+                # is re-read in this same run before anything is called complete again.
+                previous = {r["id"] for r in conn.execute("SELECT id FROM mf_journals WHERE office_code = ? AND month = ?", (office, month))}
+                if previous - set(ids):
+                    for other in months:
+                        if other != month and other not in due[i + 1:]:
+                            conn.execute("""UPDATE mf_journal_months SET status='stale', last_attempt_status='stale_possible_move', last_attempt_at=?
+                                WHERE office_code = ? AND month = ? AND status = 'complete'""", (stamp, office, other))
+                            if other not in due[:i + 1]:
+                                due.append(other)
+                            elif result.get(other, {}).get("status") == "complete":
+                                due.append(other)
                 # A month is replaced as a whole: a journal deleted in MF does not linger here.
                 conn.execute("DELETE FROM mf_journals WHERE office_code = ? AND month = ?", (office, month))
                 for r in rows:
@@ -116,13 +197,18 @@ def sync_journals(*, state_dir: Path = DEFAULT_STATE_DIR, client: Optional[Money
                     conn.execute("INSERT INTO mf_journals VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                                  (office, r["id"], month, r["transaction_date"], tid, r.get("number") if type(r.get("number")) is int else None,
                                   r.get("memo") if isinstance(r.get("memo"), str) else "", raw, hashlib.sha256(raw.encode()).hexdigest(), stamp))
-                conn.execute("""INSERT INTO mf_journal_months VALUES (?, ?, 'complete', ?, ?, NULL)
+                conn.execute("""INSERT INTO mf_journal_months (office_code, month, status, journal_count, fetched_at, error_code, last_attempt_at, last_attempt_status)
+                    VALUES (?, ?, 'complete', ?, ?, NULL, ?, 'complete')
                     ON CONFLICT(office_code, month) DO UPDATE SET status='complete', journal_count=excluded.journal_count,
-                      fetched_at=excluded.fetched_at, error_code=NULL""", (office, month, len(rows), stamp))
-            result[month] = {"status": "complete", "count": len(rows)}
+                      fetched_at=excluded.fetched_at, error_code=NULL, last_attempt_at=excluded.last_attempt_at, last_attempt_status='complete'""",
+                             (office, month, len(rows), stamp, stamp))
+            result[month] = {"status": "complete", "count": len(rows), **({"moved_from": sorted(moved)} if moved else {})}
         statuses = {v["status"] for v in result.values()}
         overall = ("nothing_due" if not result else "complete" if statuses == {"complete"}
-                   else "forbidden" if "forbidden" in statuses else "unauthorized" if "unauthorized" in statuses else "partial")
+                   else "forbidden" if "forbidden" in statuses else "unauthorized" if "unauthorized" in statuses
+                   else "rate_limited" if "rate_limited" in statuses else "partial")
+        with conn:
+            conn.execute("INSERT OR REPLACE INTO mf_journal_runs VALUES (?, ?, ?, NULL)", (office, stamp, overall))
         return {"status": overall, "months": result}
     finally:
         conn.close()
@@ -138,7 +224,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("MF_JOURNALS_FAILED")
         return 3
     # Codes and counts only.
-    months = ",".join(f"{m}:{v['status']}{':' + str(v['count']) if 'count' in v else ''}" for m, v in sorted(out["months"].items()))
+    months = ",".join(f"{m}:{v['status']}{':' + str(v['count']) if 'count' in v else ''}{':moved' if v.get('moved_from') else ''}"
+                      for m, v in sorted(out["months"].items()))
     print(f"MF_JOURNALS_{out['status'].upper()} {months}".rstrip())
     return 0 if out["status"] in ("complete", "nothing_due") else 2
 
