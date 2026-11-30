@@ -37,6 +37,14 @@ rules:
              confidence: high, requires_review: false, auto_reflectable: true,
              reason: "摘要が「為替手数料」と明確一致。"}
 
+  - id: bank_actual_generic_fee
+    # MF明細では銀行の手数料が摘要「手数料」だけで来る（D2 2026-10：8件・各1,100円以下）。少額に限る。
+    match: {counterparty_contains: [手数料], direction: withdrawal, amount_max: 1100}
+    action: {cost_model_category: bank_fee, fixed_or_variable: fixed,
+             cashflow_category: operating_outflow, business_area: bank_fee,
+             confidence: high, requires_review: false, auto_reflectable: true,
+             reason: "摘要が「手数料」のみの1,100円以下の出金。銀行の振込・取扱手数料。"}
+
   # --- 債務返済（high・auto_reflectable）---
   - id: bank_actual_policy_finance_corp
     match: {counterparty_contains: [ｾｲｻｸｺｳｺ, 政策公庫], direction: withdrawal}
@@ -44,6 +52,27 @@ rules:
              cashflow_category: financing_outflow, business_area: debt,
              confidence: high, requires_review: false, auto_reflectable: true,
              reason: "「政策公庫」「国民」の表記から日本政策金融公庫(国民生活事業)への毎月の元利返済と判断。既存journal_rules.ymlでも同名で高信頼登録済み。"}
+
+  # --- 保険（high・auto_reflectable）---
+  - id: bank_actual_nisshin_fire
+    match: {counterparty_contains: [ﾆﾂｼﾝｶｻｲ, 日新火災], direction: withdrawal}
+    action: {cost_model_category: insurance, fixed_or_variable: fixed,
+             cashflow_category: operating_outflow, business_area: insurance,
+             confidence: high, requires_review: false, auto_reflectable: true,
+             reason: "「ﾆﾂｼﾝｶｻｲ」は日新火災海上保険の口座振替。損害保険料。"}
+  - id: bank_actual_jfc_group_credit_life
+    match: {counterparty_contains: [ｺｳｺﾀﾞﾝｼﾝ, 公庫団信], direction: withdrawal}
+    action: {cost_model_category: insurance, fixed_or_variable: fixed,
+             cashflow_category: operating_outflow, business_area: insurance,
+             confidence: high, requires_review: false, auto_reflectable: true,
+             reason: "「ｺｳｺﾀﾞﾝｼﾝ」は日本政策金融公庫の団体信用生命保険の特約料。借入返済とは別の保険料。"}
+  # --- リース（high）---
+  - id: bank_actual_kirayaka_lease
+    match: {counterparty_contains: [ｷﾗﾔｶｷﾞﾝｺｳﾘ-ｽ, きらやか銀行リース], direction: withdrawal}
+    action: {cost_model_category: lease, fixed_or_variable: fixed,
+             cashflow_category: operating_outflow, business_area: lease,
+             confidence: high, requires_review: false, auto_reflectable: true,
+             reason: "「ｷﾗﾔｶｷﾞﾝｺｳﾘ-ｽ」はきらやか銀行系リース会社への口座振替。リース料。"}
 
   # --- 税理士報酬（high・auto_reflectable）---
   - id: bank_actual_tax_accountant
