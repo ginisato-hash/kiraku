@@ -156,6 +156,52 @@ class MoneyForwardClient:
             raise MoneyForwardError("Money Forward の全ページ取得件数が一致しません。")
         return result
 
+    def list_journals(self, start_date: str, end_date: str, *, per_page: int = 1000) -> List[Dict]:
+        """仕訳一覧（GET /journals、会計帳簿の閲覧権限）を日付窓の全ページ取得。読取専用。
+
+        metadata不整合・ページ間の件数変化・ID重複・範囲外の取引日は、完全取得と誤認しないよう失敗する。
+        """
+        start, end = self._parse_date(start_date), self._parse_date(end_date)
+        if not 0 <= (end - start).days <= 366:
+            raise MoneyForwardError("Money Forward の仕訳取得期間は昇順で366日差以内にしてください。")
+        if type(per_page) is not int or not 10 <= per_page <= 10000:
+            raise MoneyForwardError("Money Forward 仕訳 per_page は10〜10000で指定してください。")
+        params = {"start_date": start_date, "end_date": end_date, "per_page": per_page}
+        result: List[Dict] = []
+        seen = set()
+        expected = None
+        page = 1
+        while True:
+            response = self._get("journals", {**params, "page": page})
+            rows, metadata = response.get("journals"), response.get("metadata")
+            if not isinstance(rows, list) or not isinstance(metadata, dict):
+                raise MoneyForwardError("Money Forward 仕訳一覧の応答形式が不正です。")
+            count, pages = metadata.get("total_count"), metadata.get("total_pages")
+            if type(count) is not int or type(pages) is not int or count < 0 or pages < 0:
+                raise MoneyForwardError("Money Forward 仕訳のページ情報が不正です。")
+            if (count > 0 and pages < 1) or (count == 0 and pages > 1) or len(rows) > per_page:
+                raise MoneyForwardError("Money Forward 仕訳のページ情報と件数が一致しません。")
+            if expected is None:
+                expected = (count, pages)
+            elif expected != (count, pages):
+                raise MoneyForwardError("Money Forward 仕訳の取得中に件数が変わりました。")
+            for row in rows:
+                if not isinstance(row, dict) or not self._nonempty_string(row.get("id")) or not isinstance(row.get("branches"), list):
+                    raise MoneyForwardError("Money Forward 仕訳の形式が不正です。")
+                day = self._parse_date(row.get("transaction_date"))
+                if not start <= day <= end:
+                    raise MoneyForwardError("Money Forward 仕訳の取引日が取得期間外です。")
+                if row["id"] in seen:
+                    raise MoneyForwardError("Money Forward のページ間で仕訳IDが重複しました。")
+                seen.add(row["id"])
+                result.append(row)
+            if page >= pages:
+                break
+            page += 1
+        if len(result) != expected[0]:
+            raise MoneyForwardError("Money Forward の仕訳全ページ取得件数が一致しません。")
+        return result
+
     def _get(self, resource: str, params: Optional[Dict] = None) -> Dict:
         # 同一clientの並行実行でも、JWT交換と3req/sの制限を共有する。
         with self._lock:

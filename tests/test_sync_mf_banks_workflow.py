@@ -137,3 +137,26 @@ def test_no_public_finance_upload_raw_log_artifacts_or_unrelated_refresh():
     cleanup = workflow()["jobs"]["sync-mf-banks"]["steps"][-1]
     assert "always()" in cleanup["if"]
     assert "rm -rf -- data/private/moneyforward" in cleanup["run"]
+
+
+@pytest.mark.parametrize("printed,code,expected", [
+    ("MF_JOURNALS_COMPLETE 2026-09:complete:0,2026-10:complete:41", 0, "MF_JOURNALS_COMPLETE 2026-09:complete:0,2026-10:complete:41"),
+    ("MF_JOURNALS_FORBIDDEN 2026-08:forbidden", 2, "MF_JOURNALS_FORBIDDEN 2026-08:forbidden"),
+    ("取引先 株式会社テスト 12345円", 0, "MF_JOURNALS_NO_OUTPUT"),
+    ("", 3, "MF_JOURNALS_NO_OUTPUT"),
+])
+def test_journal_step_is_isolated_read_only_and_prints_codes_only(tmp_path, printed, code, expected):
+    item = step("journals")
+    assert item["continue-on-error"] is True
+    assert "steps.sync.outcome == 'success'" in item["if"]
+    assert set(item["env"]) == {"MF_API_KEY", "MF_OFFICE_CODE"}, "no storage token in the MF read step"
+    names = [s.get("id") for s in workflow()["jobs"]["sync-mf-banks"]["steps"]]
+    assert names.index("sync") < names.index("journals") < names.index("changed") < names.index("publish")
+    bin_dir = tmp_path / "bin"; bin_dir.mkdir()
+    stub = bin_dir / "python"
+    stub.write_text(f"#!/bin/bash\necho '{printed}'\necho 'traceback secret' >&2\nexit {code}\n")
+    stub.chmod(0o755)
+    result = run_step(item, tmp_path, {"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+    assert result.returncode == 0
+    assert result.stdout.strip() == expected
+    assert "secret" not in result.stdout + result.stderr
