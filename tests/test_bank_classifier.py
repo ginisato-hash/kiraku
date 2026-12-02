@@ -115,7 +115,23 @@ def test_rules_match_full_and_half_width_descriptions(raw, amount, rule, categor
     ("手数料", -5500),            # a large 'fee' is not assumed to be a bank charge
     ("PBサトウ タロウ", -61265),   # a transfer to a person stays for review
     ("ヤマギンCS", -49613),       # a card settlement mixes many expenses
+    ("カード手数料", -550),        # TD 7267143516: not the bare bank description
+    ("事務手数料", -330),
+    ("出金 カード手数料", -550),
+    ("手数料 返金", -100),
 ])
 def test_ambiguous_lines_stay_for_review(raw, amount):
     c = _classify(_Tx(transaction_date="2026-10-15", signed_amount=amount, counterparty_raw=raw, memo_raw=""), _rules())
     assert c["cost_model_category"] == "unknown" or c["requires_review"] is True
+
+
+def test_generic_fee_is_the_whole_description_only():
+    rules = _rules()
+    ok = [("出金 手数料", ""), ("手数料", "手数料")]
+    assert _classify(_Tx(transaction_date="2026-10-15", signed_amount=-660, counterparty_raw=ok[0][0], memo_raw=ok[0][1]), rules)["rule_id"] == "bank_actual_generic_fee"
+    assert _classify(_Tx(transaction_date="2026-10-15", signed_amount=-660, counterparty_raw=ok[1][0], memo_raw=ok[1][1]), rules)["rule_id"] == "bank_actual_generic_fee"
+    # a memo that names another kind of fee keeps the line for review
+    c = _classify(_Tx(transaction_date="2026-10-15", signed_amount=-660, counterparty_raw="手数料", memo_raw="カード手数料"), rules)
+    assert c["rule_id"] != "bank_actual_generic_fee"
+    # specific bank-fee rules still win on their own descriptions
+    assert _classify(_Tx(transaction_date="2026-10-15", signed_amount=-440, counterparty_raw="出金 フリコミテスウリヨウ", memo_raw=""), rules)["rule_id"] == "bank_actual_furikomi_fee"

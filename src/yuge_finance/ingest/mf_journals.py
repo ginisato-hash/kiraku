@@ -23,6 +23,8 @@ from .moneyforward_bank import DEFAULT_STATE_DIR, _connect
 
 REFRESH_HOURS = 20
 MAX_MONTHS = 13
+# Reads per run, re-reads of moved months included. Months still queued at the limit are recorded as not tried.
+MAX_READS_PER_RUN = 3 * MAX_MONTHS
 JST = ZoneInfo("Asia/Tokyo")
 
 SCHEMA = """
@@ -79,7 +81,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
 def _due(conn: sqlite3.Connection, office_code: str, month: str, now: datetime) -> bool:
     row = conn.execute("SELECT status, fetched_at, last_attempt_status FROM mf_journal_months WHERE office_code = ? AND month = ?",
                        (office_code, month)).fetchone()
-    if row is None or row["status"] != "complete" or row["last_attempt_status"] not in (None, "complete"):
+    # TD 7266932779 ①: a row with no recorded attempt (written before the attempt columns existed) is due. It is
+    # read again by the next regular run rather than taken as a fresh success, matching current_month_state.
+    if row is None or row["status"] != "complete" or row["last_attempt_status"] != "complete":
         return True
     return datetime.fromisoformat(row["fetched_at"]) <= now - timedelta(hours=REFRESH_HOURS)
 
@@ -138,7 +142,7 @@ def sync_journals(*, state_dir: Path = DEFAULT_STATE_DIR, client: Optional[Money
         result: Dict[str, Dict] = {}
         due = [m for m in months if _due(conn, office, m, now)]
         i = -1
-        while i + 1 < len(due) and i + 1 < 3 * MAX_MONTHS:
+        while i + 1 < len(due) and i + 1 < MAX_READS_PER_RUN:
             i += 1
             month = due[i]
             first, last = _month_bounds(month)
@@ -155,7 +159,12 @@ def sync_journals(*, state_dir: Path = DEFAULT_STATE_DIR, client: Optional[Money
                     result[month] = {"status": status}
                     if status in ("unauthorized", "forbidden", "rate_limited"):
                         # The same refusal or limit applies to the rest: record them as not tried, stop asking.
-                        rest = due[i + 1:]
+                        rest = list(dict.fromkeys(due[i + 1:]))
+                        if status in ("unauthorized", "forbidden"):
+                            # TD 7266932779 ③: a refused key also withdraws months cached earlier and not read in this
+                            # run; their snapshot stays as history only.
+                            rest += [m for m in months if m != month and m not in rest
+                                     and result.get(m, {}).get("status") != "complete"]
                         _attempt(conn, office, rest, f"not_attempted_after_{status}", stamp)
                         result.update({m: {"status": f"not_attempted_after_{status}"} for m in rest})
                 if status in ("unauthorized", "forbidden", "rate_limited"):
@@ -181,14 +190,15 @@ def sync_journals(*, state_dir: Path = DEFAULT_STATE_DIR, client: Optional[Money
                 # is re-read in this same run before anything is called complete again.
                 previous = {r["id"] for r in conn.execute("SELECT id FROM mf_journals WHERE office_code = ? AND month = ?", (office, month))}
                 if previous - set(ids):
+                    # TD 7266932779 ③: months already queued later are marked stale too, so a later 429/limit that
+                    # leaves them unread can never leave them looking current.
                     for other in months:
-                        if other != month and other not in due[i + 1:]:
-                            conn.execute("""UPDATE mf_journal_months SET status='stale', last_attempt_status='stale_possible_move', last_attempt_at=?
-                                WHERE office_code = ? AND month = ? AND status = 'complete'""", (stamp, office, other))
-                            if other not in due[:i + 1]:
-                                due.append(other)
-                            elif result.get(other, {}).get("status") == "complete":
-                                due.append(other)
+                        if other == month:
+                            continue
+                        conn.execute("""UPDATE mf_journal_months SET status='stale', last_attempt_status='stale_possible_move', last_attempt_at=?
+                            WHERE office_code = ? AND month = ? AND status = 'complete'""", (stamp, office, other))
+                        if other not in due[i + 1:]:
+                            due.append(other)
                 # A month is replaced as a whole: a journal deleted in MF does not linger here.
                 conn.execute("DELETE FROM mf_journals WHERE office_code = ? AND month = ?", (office, month))
                 for r in rows:
@@ -203,8 +213,24 @@ def sync_journals(*, state_dir: Path = DEFAULT_STATE_DIR, client: Optional[Money
                       fetched_at=excluded.fetched_at, error_code=NULL, last_attempt_at=excluded.last_attempt_at, last_attempt_status='complete'""",
                              (office, month, len(rows), stamp, stamp))
             result[month] = {"status": "complete", "count": len(rows), **({"moved_from": sorted(moved)} if moved else {})}
+        # TD 7266932779 ②: the run's outcome comes from the database, not from the months it happened to finish.
+        # Months still queued when the read limit was reached are recorded as not tried; every month that is not
+        # complete with a complete last attempt is listed with its final state, and the run is not complete.
+        stopped = any(v["status"] in ("unauthorized", "forbidden", "rate_limited") for v in result.values())
+        left = [m for m in dict.fromkeys(due[i + 1:]) if not stopped]
+        with conn:
+            if left:
+                _attempt(conn, office, left, "not_attempted_run_limit", stamp)
+            unresolved = {}
+            for m in months:
+                row = conn.execute("SELECT status, last_attempt_status FROM mf_journal_months WHERE office_code = ? AND month = ?",
+                                   (office, m)).fetchone()
+                if row is None or row["status"] != "complete" or row["last_attempt_status"] != "complete":
+                    unresolved[m] = (row["last_attempt_status"] or row["status"]) if row is not None else "never_attempted"
+        for m, st in unresolved.items():
+            result[m] = {**{k: v for k, v in result.get(m, {}).items() if k == "moved_from"}, "status": st}
         statuses = {v["status"] for v in result.values()}
-        overall = ("nothing_due" if not result else "complete" if statuses == {"complete"}
+        overall = ("nothing_due" if not result else "complete" if not unresolved and statuses == {"complete"}
                    else "forbidden" if "forbidden" in statuses else "unauthorized" if "unauthorized" in statuses
                    else "rate_limited" if "rate_limited" in statuses else "partial")
         with conn:
