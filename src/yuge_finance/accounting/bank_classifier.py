@@ -57,6 +57,10 @@ def normalize_counterparty(raw: str) -> str:
     return unicodedata.normalize("NFKC", raw).strip()
 
 
+# MF writes bank-originated withdrawals as "出金 <bank description>" (D2 2026-10 samples).
+WITHDRAWAL_PREFIX = "出金 "
+
+
 def load_rules() -> dict:
     return config.load_yaml("bank_classification_rules.yml")
 
@@ -74,6 +78,17 @@ def _match(tx: BankActualTransaction, rule: dict) -> bool:
         return False
     if "amount_max" in m and amt > m["amount_max"]:
         return False
+    eq = m.get("description_equals")
+    if eq:
+        # TD 7267143516: the whole official description must equal one of the listed values. Only the "出金 "
+        # prefix MF puts before bank-originated withdrawals (seen on フリコミテスウリヨウ etc.) is removed, and a
+        # memo, if any, must say the same thing, so "カード手数料" or a note like "事務手数料" never matches "手数料".
+        def official(text: str) -> str:
+            t = unicodedata.normalize("NFKC", text or "").strip()
+            return t[len(WITHDRAWAL_PREFIX):].strip() if t.startswith(WITHDRAWAL_PREFIX) else t
+        desc, memo = official(tx.counterparty_raw), official(tx.memo_raw)
+        wanted = {unicodedata.normalize("NFKC", str(s)).strip() for s in eq}
+        return desc in wanted and memo in ("", desc)
     cc = m.get("counterparty_contains")
     if not cc:
         return False

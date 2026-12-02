@@ -9,6 +9,7 @@
 # 上から順に評価し、最初にマッチしたルールを採用する。
 # match:
 #   counterparty_contains: 摘要(正規化前の生文字列)にいずれかを含む
+#   description_equals: NFKC正規化後の摘要全体がいずれかと完全一致（MFの「出金 」接頭辞のみ除去、メモは空か同文）
 #   direction: deposit(入金) / withdrawal(出金) / any
 #   amount_min / amount_max: 絶対値範囲(円)
 # action:
@@ -39,7 +40,9 @@ rules:
 
   - id: bank_actual_generic_fee
     # MF明細では銀行の手数料が摘要「手数料」だけで来る（D2 2026-10：8件・各1,100円以下）。少額に限る。
-    match: {counterparty_contains: [手数料], direction: withdrawal, amount_max: 1100}
+    # TD 7267143516: 部分一致にしない。正規化後の摘要全体が「手数料」と完全一致する場合だけ（MFの「出金 」接頭辞のみ除去、
+    # メモがあれば同じ文言であること）。「カード手数料」「事務手数料」等は対象外で要確認に残る。
+    match: {description_equals: [手数料], direction: withdrawal, amount_max: 1100}
     action: {cost_model_category: bank_fee, fixed_or_variable: fixed,
              cashflow_category: operating_outflow, business_area: bank_fee,
              confidence: high, requires_review: false, auto_reflectable: true,

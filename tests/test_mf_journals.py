@@ -145,3 +145,90 @@ def test_after_a_refusal_an_old_complete_snapshot_is_history_not_current(tmp_pat
     conn = mf_journals._connect(tmp_path)
     assert not mf_journals.current_month_state(conn, "1234-5678", "2026-10", later)["usable"]
     conn.close()
+
+
+# TD 7266932779 ①②③ (finance #31 follow-up).
+
+def test_a_row_without_a_recorded_attempt_is_due_not_a_fresh_success(tmp_path):
+    seed(tmp_path, first="2026-10-02")
+    client = FakeClient({"2026-10": [j("a", "2026-10-03")]})
+    mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    conn = sqlite3.connect(tmp_path / "ledger.sqlite")
+    with conn:  # what #30 wrote before the attempt columns existed: complete and fresh, no attempt recorded
+        conn.execute("UPDATE mf_journal_months SET last_attempt_status = NULL, last_attempt_at = NULL")
+    conn.close()
+    out = mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    assert len(client.calls) == 2 and out["status"] == "complete", "read again by the next run, not skipped as cached"
+    conn = mf_journals._connect(tmp_path)
+    assert mf_journals.current_month_state(conn, "1234-5678", "2026-10", NOW)["usable"] is True
+    conn.close()
+
+
+def test_months_left_at_the_read_limit_make_the_run_partial(tmp_path, monkeypatch):
+    seed(tmp_path)
+    monkeypatch.setattr(mf_journals, "MAX_READS_PER_RUN", 2)
+    client = FakeClient({"2026-08": [], "2026-09": [], "2026-10": []})
+    out = mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    assert len(client.calls) == 2 and out["status"] == "partial"
+    assert out["months"]["2026-10"] == {"status": "not_attempted_run_limit"}
+    assert _months(tmp_path)["2026-10"] == ("never_complete", "not_attempted_run_limit")
+
+
+def test_a_month_completed_then_made_stale_is_not_reported_complete(tmp_path, monkeypatch):
+    seed(tmp_path, first="2026-09-02")
+    client = FakeClient({"2026-09": [j("a", "2026-09-03")], "2026-10": [j("x", "2026-10-05"), j("y", "2026-10-06")]})
+    mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    # October loses y (possibly re-dated into a cached month); September must be re-read, but the limit stops at one read.
+    client.months["2026-10"] = [j("x", "2026-10-05")]
+    _age(tmp_path, "2026-10", 30)
+    monkeypatch.setattr(mf_journals, "MAX_READS_PER_RUN", 1)
+    out = mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    assert out["status"] == "partial" and out["months"]["2026-09"]["status"] == "not_attempted_run_limit"
+    assert _months(tmp_path)["2026-09"] == ("stale", "not_attempted_run_limit")
+    conn = mf_journals._connect(tmp_path)
+    assert not mf_journals.current_month_state(conn, "1234-5678", "2026-09", NOW)["usable"]
+    conn.close()
+
+
+def test_a_month_already_queued_later_is_made_stale_before_a_rate_limit(tmp_path):
+    seed(tmp_path, first="2026-09-02")
+    client = FakeClient({"2026-09": [j("a", "2026-09-03"), j("b", "2026-09-04")], "2026-10": [j("x", "2026-10-05")]})
+    mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    _age(tmp_path, "2026-09", 30)
+    _age(tmp_path, "2026-10", 30)
+    client.months["2026-09"] = [j("a", "2026-09-03")]  # b left September; October (queued next) may now hold it
+
+    calls = {"n": 0}
+    real = client.list_journals
+
+    def limited(start, end):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise MoneyForwardError("limit", status_code=429)
+        return real(start, end)
+    client.list_journals = limited
+    out = mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    assert out["status"] == "rate_limited"
+    assert _months(tmp_path)["2026-10"][0] == "stale", "not left as a complete snapshot"
+    conn = mf_journals._connect(tmp_path)
+    assert not mf_journals.current_month_state(conn, "1234-5678", "2026-10", NOW)["usable"]
+    conn.close()
+
+
+def test_a_refused_key_withdraws_fresh_cached_months_too(tmp_path):
+    seed(tmp_path, first="2026-09-02")
+    client = FakeClient({"2026-09": [j("a", "2026-09-03")], "2026-10": [j("x", "2026-10-05")]})
+    mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+    _age(tmp_path, "2026-10", 30)  # September stays a fresh cache, not due
+    for code, status in ((401, "unauthorized"), (403, "forbidden")):
+        _age(tmp_path, "2026-10", 30)
+        client.refuse = code
+        out = mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)
+        assert out["status"] == status
+        assert _months(tmp_path)["2026-09"] == ("complete", f"not_attempted_after_{status}")
+        conn = mf_journals._connect(tmp_path)
+        assert not mf_journals.current_month_state(conn, "1234-5678", "2026-09", NOW)["usable"], "history only"
+        conn.close()
+        client.refuse = None
+        mf_journals.sync_journals(state_dir=tmp_path, client=client, now=NOW)  # recovers on the next good run
+        assert _months(tmp_path)["2026-09"] == ("complete", "complete")
