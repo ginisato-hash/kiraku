@@ -40,6 +40,9 @@ import requests
 
 PRIVATE_BUCKET = "kiraku-finance-private"
 SUMMARY_KEY = "bank-sync/latest/summary.json"
+# Issue #72 D2 (TD 7284466131): name-free payroll reconciliation records, read by the BI cost view only.
+PAYROLL_RECONCILIATION_KEY = "payroll-reconciliation/records.json"
+PAYROLL_RECONCILIATION_FILE = "payroll_reconciliations.json"
 DEFAULT_STATE_DIR = Path("data/private/moneyforward")
 MAX_STATE_BYTES = 290_000_000
 MAX_SUMMARY_BYTES = 2_000_000
@@ -182,13 +185,13 @@ class PrivateR2Client:
 
     @staticmethod
     def _object_suffix(key: str) -> str:
-        if key != SUMMARY_KEY and not STATE_KEY_RE.fullmatch(key):
+        if key not in (SUMMARY_KEY, PAYROLL_RECONCILIATION_KEY) and not STATE_KEY_RE.fullmatch(key):
             raise MoneyForwardStorageError("MF_STORAGE_OBJECT_KEY_INVALID")
         # Cloudflare REST explicitly requires literal slash separators.
         return "/objects/" + quote(key, safe="/")
 
     def get_object(self, key: str, *, allow_missing: bool = False) -> bytes | None:
-        limit = MAX_SUMMARY_BYTES if key == SUMMARY_KEY else MAX_STATE_BYTES
+        limit = MAX_SUMMARY_BYTES if key in (SUMMARY_KEY, PAYROLL_RECONCILIATION_KEY) else MAX_STATE_BYTES
         return self._request(
             "GET", self._object_suffix(key), limit=limit,
             allow_missing=allow_missing,
@@ -282,6 +285,26 @@ def restore(state_dir: Path, *, client: PrivateR2Client | None = None) -> bool:
     return True
 
 
+def restore_payroll_reconciliation(state_dir: Path, *, client: PrivateR2Client | None = None) -> bool:
+    """Copy the private payroll reconciliation records next to a restored ledger (read only; absent → False).
+
+    It is never written back by this module and never touches the ledger generation.
+    """
+    client = client if client is not None else PrivateR2Client.from_env()
+    client.assert_private()
+    target = Path(state_dir) / PAYROLL_RECONCILIATION_FILE
+    if target.exists() or target.is_symlink():
+        raise MoneyForwardStorageError("MF_STORAGE_LOCAL_STATE_EXISTS")
+    raw = client.get_object(PAYROLL_RECONCILIATION_KEY, allow_missing=True)
+    if raw is None:
+        return False
+    if not isinstance(_decode_json(raw, "MF_PAYROLL_RECONCILIATION_INVALID").get("reconciliations"), list):
+        raise MoneyForwardStorageError("MF_PAYROLL_RECONCILIATION_INVALID")
+    _private_directory(Path(state_dir))
+    _write_private(target, raw)
+    return True
+
+
 def _sqlite_snapshot(source: Path, target: Path) -> bytes:
     if source.is_symlink() or not source.is_file():
         raise MoneyForwardStorageError("MF_STORAGE_STATE_MISSING")
@@ -348,7 +371,7 @@ def publish(state_dir: Path, *, client: PrivateR2Client | None = None) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Persist the private MF ledger; no payload logging.")
-    parser.add_argument("command", choices=("ensure-bucket", "restore", "publish"))
+    parser.add_argument("command", choices=("ensure-bucket", "restore", "publish", "restore-payroll-reconciliation"))
     parser.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR)
     args = parser.parse_args(argv)
     try:
@@ -358,6 +381,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "restore":
             restored = restore(args.state_dir)
             print("MF_STORAGE_RESTORED" if restored else "MF_STORAGE_INITIAL_STATE")
+        elif args.command == "restore-payroll-reconciliation":
+            found = restore_payroll_reconciliation(args.state_dir)
+            print("MF_PAYROLL_RECONCILIATION_RESTORED" if found else "MF_PAYROLL_RECONCILIATION_ABSENT")
         else:
             publish(args.state_dir)
             print("MF_STORAGE_PUBLISHED")
