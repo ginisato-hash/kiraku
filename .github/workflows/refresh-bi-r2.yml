@@ -170,6 +170,9 @@ jobs:
             echo "MF_LEDGER_RESTORE_FAILED: costs carry no coverage."
           elif [ "$out" = "MF_STORAGE_RESTORED" ]; then
             echo "YUGE_MF_STATE_DIR=$dir" >> "$GITHUB_ENV"; echo "MF_LEDGER_RESTORED for cost coverage."
+            # D2 (TD 7284466131): name-free payroll reconciliation records (private R2 only). A failure applies none.
+            python -m yuge_finance.moneyforward_storage restore-payroll-reconciliation --state-dir "$dir" 2>/dev/null \
+              || echo "MF_PAYROLL_RECONCILIATION_RESTORE_FAILED: none applied."
           else
             echo "MF_LEDGER_ABSENT (no committed generation): costs carry no coverage."
           fi

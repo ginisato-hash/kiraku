@@ -49,7 +49,7 @@ def _payroll_labor_actual(month: str):
 
 def _cost_view(conn, month: str) -> Dict:
     """D2: 銀行出金（費目候補）とMF給与実績から月別の費用実績、完了月平均の基準予測（当月〜3か月先）。"""
-    from .accounting import bank_classifier, cost_view
+    from .accounting import bank_classifier, cost_view, payroll_reconciliation
     from .ingest import bank_actuals, mf_ledger
     # D2 (TD 7073689737): the restored private MF ledger, when the job provides it, is the bank source and carries
     # the account × month coverage; otherwise the local bank CSV import (no coverage, never shown as 確定).
@@ -62,12 +62,15 @@ def _cost_view(conn, month: str) -> Dict:
             loaded = None
     txns, coverage = loaded if loaded is not None else (bank_actuals.load_all(conn), None)
     rules = bank_classifier.load_rules()
+    # D2 (TD 7284466131): bank transfers reconciled one-to-one with a confirmed MF給与 pay run are payroll payments.
+    reconciled = payroll_reconciliation.reconciled_ids(txns, payroll_reconciliation.load(Path(mf_dir) if loaded is not None else None))
+    classify = payroll_reconciliation.with_reconciled_payroll(lambda t: bank_classifier.classify_bank_transaction(t, rules), reconciled)
     # The payroll is looked up for every month the cost view can show: months with bank lines, the selected month,
     # and every month the coverage speaks for (a covered month with no line still has its MF給与 actual).
     months = sorted({t.transaction_date[:7] for t in txns if t.transaction_date} | {month} | set(coverage or {}))
     payroll = {m: _payroll_labor_actual(m) for m in months}
     this_month = datetime.now(ZoneInfo("Asia/Tokyo")).strftime("%Y-%m")
-    actuals = cost_view.actual_costs(txns, lambda t: bank_classifier.classify_bank_transaction(t, rules), payroll,
+    actuals = cost_view.actual_costs(txns, classify, payroll,
                                      coverage=coverage, closed_before=this_month)
     y, mo = int(month[:4]), int(month[5:7])
     ahead = [f"{y + (mo - 1 + i) // 12:04d}-{(mo - 1 + i) % 12 + 1:02d}" for i in range(4)]
