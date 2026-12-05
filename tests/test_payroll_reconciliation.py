@@ -61,3 +61,16 @@ def test_storage_restores_the_record_beside_the_ledger_or_reports_absent(tmp_pat
     with pytest.raises(storage.MoneyForwardStorageError):
         storage.restore_payroll_reconciliation(tmp_path / "other", client=client)
     assert storage.PrivateR2Client._object_suffix(storage.PAYROLL_RECONCILIATION_KEY).endswith(storage.PAYROLL_RECONCILIATION_KEY)
+
+
+def test_reconciled_month_without_its_payroll_total_is_excluded_but_labour_not_obtained():
+    """11月の照合記録あり・11月の給与月合計は未取得（stageは10月のみ）：重複除外はするが人件費0にしない。"""
+    nov = [tx("mf:n", -644, date="2026-11-13"), tx("mf:o", -50, date="2026-11-20")]
+    rec = {"pay_date": "2026-11-13", "bank_account_key": "yamagata", "count": 1, "total": 644,
+           "bank_transaction_ids": ["mf:n"]}
+    classify = pr.with_reconciled_payroll(unknown, pr.reconciled_ids(TX + nov, [REC, rec]))
+    payroll = {"2026-10": {"cost_status": "computed", "cost": 1000, "cost_source": "MF給与"}}
+    a = actual_costs(TX + nov, classify, payroll, legacy_last_date=True)
+    assert a["2026-11"]["excluded_payroll_paid"] == 644 and a["2026-11"]["unclassified"] == 50
+    assert a["2026-11"]["labor"]["amount"] is None and a["2026-11"]["complete"] is False
+    assert a["2026-10"]["labor"]["amount"] == 1000 and a["2026-10"]["excluded_payroll_paid"] == 300

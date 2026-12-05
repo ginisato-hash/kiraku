@@ -214,10 +214,16 @@ def refresh(months: List[str], dry_run: bool = False, conn=None,
         "exclude_statuses", ["cancelled", "canceled", "black"])
     today_jst = date.fromisoformat(today_jst_override) if today_jst_override else None
 
+    # Issue #72 D2 (TD 7418196984): an accounting month (bank/payroll lines, MF coverage, month close) does not
+    # depend on bookings. The closed months of the lookback window are built even with no booking, so a month
+    # such as 2026-11 is not dropped. Their Beds24 fetch still runs: a failed fetch stays in failed_months and
+    # is never shown as zero.
+    accounting_months: List[str] = []
     if auto_months_with_bookings:
         discovered = discover_months_with_bookings(conn, exclude)
+        accounting_months = month_list(_month_add(current_month(), -AUTO_LOOKBACK_MONTHS), AUTO_LOOKBACK_MONTHS)
         if discovered["months_with_any_booking"]:
-            months = discovered["months_with_any_booking"]
+            months = sorted(set(discovered["months_with_any_booking"]) | set(accounting_months))
 
     for m in months:
         try:
@@ -242,8 +248,11 @@ def refresh(months: List[str], dry_run: bool = False, conn=None,
 
     # 予約が実在する月一覧（DB全体スキャン。追加fetchはしない＝legacyパスでも無償で取得できる）
     booking_months = _scan_months_from_db(conn, exclude)
-    available_months = [m for m in booking_months["months_with_any_booking"] if m in success] or list(success)
-    default_month = compute_default_month(available_months, current_month())
+    booked_success = [m for m in booking_months["months_with_any_booking"] if m in success]
+    available_months = (sorted(set(booked_success) | {m for m in accounting_months if m in success})
+                        or list(success))
+    # The default month keeps its booking meaning; an accounting-only month is selectable, never the default.
+    default_month = compute_default_month(booked_success or available_months, current_month())
     if default_month in success:
         cur = default_month
     elif success:
@@ -275,6 +284,7 @@ def refresh(months: List[str], dry_run: bool = False, conn=None,
         "ok": len(errors) == 0,
         "default_month": default_month,
         "available_months": available_months,
+        "accounting_months": accounting_months,
         "months_with_any_booking": booking_months["months_with_any_booking"],
         "months_with_active_booking": booking_months["months_with_active_booking"],
     }
@@ -320,6 +330,7 @@ def refresh(months: List[str], dry_run: bool = False, conn=None,
                 "revenue_comparison_status": rr_cur.get("revenue_comparison_status", "同月比較対象外"),
                 "default_month": default_month,
                 "available_months": available_months,
+                "accounting_months": accounting_months,
                 "months_with_any_booking": booking_months["months_with_any_booking"],
                 "months_with_active_booking": booking_months["months_with_active_booking"],
                 "month_snapshots": month_snapshots,
