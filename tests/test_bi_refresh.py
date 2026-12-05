@@ -335,3 +335,58 @@ def test_today_summary_without_an_aggregation_date_is_withheld(isolated, monkeyp
     summary = json.loads((tmp / "data" / "output" / "latest" / "bi" / "manifest.json").read_text(encoding="utf-8"))["today_global_summary"]
     assert summary["date_jst"] is None
     assert all(v is None for k, v in summary.items() if k != "calculated_at_jst"), "no date, no figures — never relabelled as today"
+
+
+# ---------------- 会計対象月（予約月と独立。Issue #72 D2, TD 7418196984）----------------
+def _fetch_oct_dec_only(month, conn):
+    """2026-10/12だけ予約がある。11月は取得成功・予約0件（合成）。"""
+    if month not in ("2026-10", "2026-12"):
+        return 0
+    recs = [BookingRecord(booking_id=f"{month}-A", checkin_date=f"{month}-10", checkout_date=f"{month}-11",
+                          status="confirmed", gross_revenue=20000).finalize()]
+    db.upsert(conn, "beds24_bookings", recs)
+    return len(recs)
+
+
+def test_accounting_month_without_bookings_is_built_with_its_bank_cost(isolated, monkeypatch):
+    from yuge_finance.normalize.schema import BankActualTransaction
+    monkeypatch.delenv("YUGE_MF_STATE_DIR", raising=False)
+    monkeypatch.setattr(bi_refresh, "_fetch_beds24", _fetch_oct_dec_only)
+    monkeypatch.setattr(bi_refresh, "current_month", lambda: "2026-12")
+    tmp, conn = isolated
+    db.upsert(conn, "bank_actual_transactions", [BankActualTransaction(
+        bank_account_key="X", transaction_date="2026-11-20", row_number=1, counterparty_raw="ZHｾﾞｲﾘｼﾎｳｼﾕｳ",
+        memo_raw="ZHｾﾞｲﾘｼﾎｳｼﾕｳ", withdrawal_amount=39600, balance_after=1000000).finalize()])
+
+    status = bi_refresh.refresh([], conn=conn, auto_months_with_bookings=True)
+
+    assert "2026-11" not in status["months_with_any_booking"]
+    assert status["accounting_months"] == ["2026-10", "2026-11"]
+    assert "2026-11" in status["available_months"] and "2026-11" not in status["errors"]
+    assert status["default_month"] == "2026-12", "an accounting-only month never becomes the default"
+    out = tmp / "data" / "output" / "latest" / "bi"
+    snap = json.loads((out / "months" / "2026-11" / "bi_snapshot.json").read_text(encoding="utf-8"))
+    assert snap["target_month"] == "2026-11"
+    assert snap["cost_view"]["actuals"]["2026-11"]["total_known"] + snap["cost_view"]["actuals"]["2026-11"]["unclassified"] == 39600
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert "2026-11" in manifest["month_snapshots"] and manifest["accounting_months"] == ["2026-10", "2026-11"]
+
+
+def test_accounting_month_whose_booking_fetch_failed_is_failed_not_zero(isolated, monkeypatch):
+    def fetch(month, conn):
+        if month == "2026-11":
+            raise RuntimeError("upstream")
+        return _fetch_oct_dec_only(month, conn)
+
+    monkeypatch.setattr(bi_refresh, "_fetch_beds24", fetch)
+    monkeypatch.setattr(bi_refresh, "current_month", lambda: "2026-12")
+    tmp, conn = isolated
+    _fetch_oct_dec_only("2026-10", conn)  # 既存データ
+
+    status = bi_refresh.refresh([], conn=conn, auto_months_with_bookings=True)
+
+    assert "2026-11" not in status["available_months"]
+    out = tmp / "data" / "output" / "latest" / "bi"
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["refresh_ok"] is False and manifest["failed_months"] == ["2026-11"]
+    assert not (out / "months" / "2026-11").exists()
